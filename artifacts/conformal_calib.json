@@ -1,0 +1,35 @@
+{
+  "alpha": 0.05,
+  "mode": "asymmetric",
+  "feature_columns": [
+    "remaining_km",
+    "rolling_speed_kmh",
+    "in_deadzone",
+    "deadzone_length_km",
+    "grade_pct",
+    "weather_severity",
+    "hour_sin",
+    "hour_cos",
+    "is_weekend"
+  ],
+  "model_type": "catboost",
+  "n_calib_global": 3582,
+  "n_calib_dead_zone": 3537,
+  "n_calib_open_road": 45,
+  "quantiles": {
+    "global": {
+      "q_low": 20.811859845004733,
+      "q_high": 43.791277947233155
+    },
+    "dead_zone": {
+      "q_low": 20.811859845004733,
+      "q_high": 44.03619906132877
+    },
+    "open_road": {
+      "q_low": 23.766368914303907,
+      "q_high": 17.257624971518656
+    }
+  },
+  "min_regime_samples": 25,
+  "calibrated_at_utc": "2026-12-14T23:48:58.986008Z"
+}

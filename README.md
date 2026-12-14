@@ -89,6 +89,24 @@ Heavy public datasets (**TUM Heavy-Duty Truck Dataset** ~9.7 GB, **Ookla Open Da
 
 ---
 
+## Verified Real-Data Benchmarks
+
+### 1. O-4 Istanbul – Bolu – Ankara Corridor (`data/processed/`)
+- **Road Geometry:** 644 OSM motorway/tunnel ways (11,344 nodes → 354 waypoints, **409.5 km**).
+- **Cellular Coverage:** 7,139 real Ookla mobile tiles in bounding box (**1,491** intersecting O-4), combined with Open-Meteo terrain elevation/grade and archive weather → **13 real dead-zone polygons** (up to 20.6 km contiguous zero/weak-signal stretches and Bolu Mountain Tunnel).
+- **Normal Transit Check-Call Suppression:** **100%** false-alarm suppression across 96 dead-zone replay steps (0 unnecessary driver calls).
+
+### 2. Zero-Leakage Conformal ETA on TUM DT-CARGO (`artifacts/`)
+Trained on **25,337 real Class-N3 heavy truck highway legs** across **6,704 distinct tours** (from 151,598 raw tracks in Zenodo `10.5281/zenodo.16411298`), split strictly by `(vehicle_id, tour_id)` and chronologically (**4,022 train / 1,341 calib / 1,341 future test tours**, causal `shift(1)` speed features only):
+
+| Held-Out Future Test Subset | Samples | MAE (min) | RMSE (min) | Target Coverage | Empirical Coverage | Mean Width (min) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Overall** | 9,736 | 11.05 | 16.06 | 95.0% | **94.03%** | 62.41 |
+| **Dead-Zone / Signal-Loss Exposed** | 8,761 | 11.46 | 16.60 | 95.0% | **94.01%** | 64.83 |
+| **Open Road** | 975 | 7.39 | 9.98 | 95.0% | **94.26%** | 40.64 |
+
+---
+
 ## Engineering Guarantees
 
 - **Zero Data Leakage:** `corridor_guard.ml.split.voyage_level_split` splits strictly by `trip_id` and trip start timestamp, enforced by `assert_no_trip_leakage` and automated tests in `tests/test_leakage.py`.

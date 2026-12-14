@@ -1,0 +1,58 @@
+{
+  "dataset": "TUM DT-CARGO (Zenodo 10.5281/zenodo.16411298, input/tracks.csv + fleet.csv)",
+  "split_strategy": "voyage_level_tour_temporal_zero_leakage",
+  "feature_leakage_guards": [
+    "No current-track avg_speed/max_speed used",
+    "rolling_speed_kmh strictly causal shift(1) over vehicle history",
+    "Missing first-track speed imputed using train-split median only",
+    "Zero overlapping (vehicle_id, tour_id) across train/calib/test",
+    "Strict chronological ordering of tour start timestamps"
+  ],
+  "overall": {
+    "n_samples": 9736,
+    "mae_min": 11.0525,
+    "rmse_min": 16.0613,
+    "target_coverage": 0.95,
+    "empirical_coverage": 0.9403,
+    "mean_interval_width_min": 62.4089,
+    "winkler_score": 87.2462
+  },
+  "dead_zone_subset": {
+    "n_samples": 8761,
+    "mae_min": 11.4598,
+    "rmse_min": 16.6012,
+    "target_coverage": 0.95,
+    "empirical_coverage": 0.9401,
+    "mean_interval_width_min": 64.8314,
+    "winkler_score": 90.416
+  },
+  "open_road_subset": {
+    "n_samples": 975,
+    "mae_min": 7.3933,
+    "rmse_min": 9.9766,
+    "target_coverage": 0.95,
+    "empirical_coverage": 0.9426,
+    "mean_interval_width_min": 40.6409,
+    "winkler_score": 58.7641
+  },
+  "n_train_tours": 4022,
+  "n_calib_tours": 1341,
+  "n_test_tours": 1341,
+  "n_train_rows": 12019,
+  "n_calib_rows": 3582,
+  "n_test_rows": 9736,
+  "conformal_quantiles": {
+    "global": {
+      "q_low": 20.811859845004733,
+      "q_high": 43.791277947233155
+    },
+    "dead_zone": {
+      "q_low": 20.811859845004733,
+      "q_high": 44.03619906132877
+    },
+    "open_road": {
+      "q_low": 23.766368914303907,
+      "q_high": 17.257624971518656
+    }
+  }
+}
