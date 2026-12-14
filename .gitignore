@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local data & scratch files (keep processed lightweight artifacts in data/processed/ & artifacts/)
+data/raw/
+*.tmp
+*.db
+*.sqlite
+*.sqlite3
+*.zip
+*.tar.gz
+*.osm.pbf
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS / Editors
+.DS_Store
+.vscode/
+.idea/
