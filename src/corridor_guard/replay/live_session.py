@@ -232,18 +232,26 @@ def evaluate_live_frame(
     else:
         eff_speed = min(base_speed, speed_limit)
 
-    # Calibrated Conformal ETA (either dead-zone exit window or remaining corridor ETA)
+    # Calibrated Conformal ETA:
+    # - Open road (or long >=25 km horizon): full TUM DT-CARGO CatBoost + Mondrian Conformal window
+    # - Short local dead-zone / tunnel exit (<25 km): proportional conformal margin around physical
+    #   transit time so a 2 km tunnel shows a realistic 2-8 min exit window instead of a 100 km tour margin.
     horizon_km = (
         dz_match.segment.length_km
         if (in_deadzone and dz_match.segment is not None)
-        else (18.0 if manual_outage else max(5.0, remaining_km))
+        else (12.0 if manual_outage else max(5.0, remaining_km))
     )
-    if eta_predictor is not None and eta_predictor.calibration is not None:
+    ref_speed = max(35.0, eff_speed if eff_speed > 10 else base_speed)
+    if (
+        eta_predictor is not None
+        and eta_predictor.calibration is not None
+        and not (in_deadzone and horizon_km < 25.0)
+    ):
         hr_rad = 2.0 * math.pi * (now_utc.hour + now_utc.minute / 60.0) / 24.0
         eta_window = eta_predictor.predict_exit_window(
             {
                 "remaining_km": horizon_km,
-                "rolling_speed_kmh": max(35.0, eff_speed if eff_speed > 10 else base_speed),
+                "rolling_speed_kmh": ref_speed,
                 "in_deadzone": 1.0 if in_deadzone else 0.0,
                 "deadzone_length_km": horizon_km if in_deadzone else 0.0,
                 "grade_pct": grade_pct,
@@ -255,19 +263,24 @@ def evaluate_live_frame(
             reference_time_utc=now_utc,
         )
     else:
-        pt = round((horizon_km / max(40.0, eff_speed or 65.0)) * 60.0, 1)
+        pt = round((horizon_km / ref_speed) * 60.0, 1)
+        # Scale calibrated dead-zone quantile (~44 min per ~80 km tour) to short segment length
+        q_high_scaled = max(4.5, round(44.0 * (horizon_km / 65.0) + weather_sev * 5.0, 1))
+        lo = max(1.0, round(pt * 0.8, 1))
+        hi = round(pt + q_high_scaled, 1)
         eta_window = ETAWindow(
             point_estimate_min=pt,
-            lower_min=max(0.0, round(pt * 0.75, 1)),
-            upper_min=round(pt * 1.35 + 4.0, 1),
+            lower_min=lo,
+            upper_min=hi,
             confidence_level=0.95,
             regime="dead_zone" if in_deadzone else "open_road",
             reference_time_utc=now_utc,
-            earliest_eta_utc=now_utc + timedelta(minutes=pt * 0.75),
+            earliest_eta_utc=now_utc + timedelta(minutes=lo),
             expected_eta_utc=now_utc + timedelta(minutes=pt),
-            latest_eta_utc=now_utc + timedelta(minutes=pt * 1.35 + 4.0),
+            latest_eta_utc=now_utc + timedelta(minutes=hi),
         )
 
+    baseline_eta_window = eta_window
     if extra_delay > 0:
         eta_window = ETAWindow(
             point_estimate_min=round(eta_window.point_estimate_min + extra_delay, 1),
@@ -293,7 +306,7 @@ def evaluate_live_frame(
         speed_kmh=eff_speed,
         stopped_duration_min=stopped_min,
         corridor_deviation_km=deviation_km,
-        conformal_exit_window=eta_window if in_deadzone else None,
+        conformal_exit_window=baseline_eta_window if in_deadzone else None,
     )
     decision = detector.evaluate(obs)
 
