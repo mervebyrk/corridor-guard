@@ -13,6 +13,12 @@ from corridor_guard.replay.live_session import (
     evaluate_live_frame,
     generate_dispatch_report_markdown,
 )
+from corridor_guard.replay.showcase import (
+    ShowcaseScenario,
+    ShowcaseStep,
+    build_showcase_scenarios,
+    evaluate_showcase_ai_step,
+)
 
 __all__ = [
     "DualNotification",
@@ -22,6 +28,10 @@ __all__ = [
     "ReplayEngine",
     "ReplayStep",
     "ReplaySummary",
+    "ShowcaseScenario",
+    "ShowcaseStep",
+    "build_showcase_scenarios",
     "evaluate_live_frame",
+    "evaluate_showcase_ai_step",
     "generate_dispatch_report_markdown",
 ]

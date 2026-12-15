@@ -16,6 +16,7 @@ import html
 import io
 import json
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -48,6 +49,12 @@ from corridor_guard.replay.live_session import (
     LiveHazard,
     evaluate_live_frame,
     generate_dispatch_report_markdown,
+)
+from corridor_guard.replay.showcase import (
+    ShowcaseScenario,
+    ShowcaseStep,
+    build_showcase_scenarios,
+    evaluate_showcase_ai_step,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -331,6 +338,71 @@ CUSTOM_CSS = """
     word-break: break-all;
     margin-top: 6px;
 }
+/* Guided Showcase Story Theatre */
+.cg-stage {
+    background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+    border: 2px solid #2563eb;
+    border-radius: 14px;
+    padding: 14px 18px;
+    margin-top: 6px;
+    margin-bottom: 14px;
+    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.08);
+}
+.cg-stepper {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+.cg-step-pill {
+    font-size: 0.76rem;
+    font-weight: 700;
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    color: #475569;
+}
+.cg-step-done {
+    background: #dcfce7;
+    color: #166534;
+    border: 1px solid #86efac;
+}
+.cg-step-active {
+    background: #2563eb;
+    color: #ffffff;
+    box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35);
+}
+.cg-stage-headline {
+    font-size: 1.02rem;
+    font-weight: 800;
+    color: #0f172a;
+    margin-bottom: 10px;
+}
+.cg-actors-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 12px;
+    margin-bottom: 6px;
+}
+.cg-actor-box {
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 11px;
+    padding: 11px 14px;
+    font-size: 0.87rem;
+    line-height: 1.45;
+    color: #1e293b;
+}
+.cg-actor-driver { border-left: 4px solid #0ea5e9; }
+.cg-actor-dispatch { border-left: 4px solid #8b5cf6; }
+.cg-actor-label {
+    font-size: 0.72rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #64748b;
+    margin-bottom: 4px;
+}
 </style>
 """
 
@@ -489,6 +561,10 @@ def _inject_hazard(
 def _reset_simulation(step: int = 185) -> None:
     st.session_state["sim_step"] = step
     st.session_state["is_playing"] = False
+    st.session_state["showcase_id"] = None
+    st.session_state["showcase_step_idx"] = 0
+    st.session_state["showcase_auto"] = False
+    st.session_state["dispatch_to_driver_alert"] = None
     st.session_state["hazards"] = []
     st.session_state["acknowledged_hazard_ids"] = []
     st.session_state["elapsed_dz_min"] = 0.0
@@ -500,63 +576,120 @@ def _reset_simulation(step: int = 185) -> None:
     st.session_state["last_ai_result"] = None
 
 
-def _apply_quick_scenario(trip_df: pd.DataFrame, scenario_id: str, is_tr: bool) -> None:
-    """Configure a clear 1-click demonstration scenario so first-time users see value immediately."""
-    if scenario_id == "normal_deadzone":
-        # Position inside the long 19.5 km O-4 dead zone (km ~333) with normal transit silence
-        idx = _step_for_km(trip_df, 333.0)
-        _reset_simulation(step=idx)
-        st.session_state["elapsed_dz_min"] = 12.0
-        st.session_state["avoided_calls"] = 3
-        _append_event_log(
-            333.0,
-            "Arama Önlendi",
-            "Araç 19.5 km'lik kör bölgede; çıkış süresi dolmadığı için şoför gereksiz aranmadı.",
+def _sync_showcase_step_state(
+    trip_df: pd.DataFrame,
+    scenario: ShowcaseScenario,
+    step_idx: int,
+    *,
+    is_tr: bool,
+    speak_tts: bool = False,
+) -> ShowcaseStep:
+    """Apply a choreographed showcase step onto the live map, Driver Tablet, and Dispatch Desk."""
+    clamped = max(0, min(len(scenario.steps) - 1, step_idx))
+    st.session_state["showcase_step_idx"] = clamped
+    st.session_state["showcase_step_started_at"] = time.monotonic()
+    sc_step = scenario.steps[clamped]
+
+    st.session_state["sim_step"] = _step_for_km(trip_df, sc_step.corridor_km)
+    st.session_state["hazards"] = list(sc_step.hazards)
+    st.session_state["elapsed_dz_min"] = sc_step.elapsed_deadzone_min
+    st.session_state["avoided_calls"] = sc_step.avoided_calls_count
+    st.session_state["triggered_calls"] = sc_step.triggered_calls_count
+    st.session_state["dispatch_to_driver_alert"] = sc_step.dispatch_alert_to_driver_tr
+
+    if sc_step.sms_packet:
+        if (
+            not st.session_state["sms_history"]
+            or st.session_state["sms_history"][0] != sc_step.sms_packet
+        ):
+            st.session_state["sms_history"].insert(0, sc_step.sms_packet)
+
+    if sc_step.driver_transcript_for_ai:
+        # Use deterministic fast Demo Rule evaluation during animated showcase playback
+        res = evaluate_showcase_ai_step(sc_step.driver_transcript_for_ai, provider_name="demo")
+        st.session_state["last_ai_result"] = res
+        cust = res.extraction.customer_message_tr if is_tr else res.extraction.customer_message_en
+        if (
+            not st.session_state["customer_messages"]
+            or st.session_state["customer_messages"][0] != cust
+        ):
+            st.session_state["customer_messages"].insert(0, cust)
+    elif clamped == 0:
+        st.session_state["last_ai_result"] = None
+
+    _append_event_log(
+        sc_step.corridor_km,
+        f"Adım {sc_step.step_number}/{len(scenario.steps)}",
+        sc_step.headline_tr if is_tr else sc_step.headline_en,
+    )
+
+    if speak_tts:
+        _speak_browser_tts(
+            sc_step.tts_voice_tr if is_tr else sc_step.tts_voice_en,
+            "tr-TR" if is_tr else "en-US",
         )
-        st.toast(
-            "🟢 Normal Kör Bölge Senaryosu: 4G kesik ama çıkış süresi içinde — şoför aranmıyor!"
-            if is_tr
-            else "🟢 Normal Dead-Zone Transit: 4G offline within expected window — no check-call!"
+    return sc_step
+
+
+def _start_showcase(
+    trip_df: pd.DataFrame,
+    scenario_id: str,
+    *,
+    is_tr: bool,
+    auto_play: bool = True,
+    speak_tts: bool = True,
+) -> None:
+    scenarios = build_showcase_scenarios()
+    scenario = scenarios[scenario_id]
+    _reset_simulation()
+    st.session_state["showcase_id"] = scenario_id
+    st.session_state["showcase_auto"] = auto_play
+    _sync_showcase_step_state(trip_df, scenario, 0, is_tr=is_tr, speak_tts=speak_tts)
+
+
+def _send_dispatch_alert_to_driver(
+    frame: LiveFrameEvaluation,
+    alert_text: str,
+    *,
+    is_tr: bool,
+) -> None:
+    """Send a 160-char 2G SMS from Coordination Desk to Driver Tablet + speak aloud via TTS."""
+    clean = alert_text.strip()
+    if not clean:
+        return
+    sms_pkt = encode_sms(
+        TelemetrySMSPacket(
+            vehicle_id="34CG001",
+            timestamp=datetime.now(timezone.utc),
+            latitude=frame.latitude,
+            longitude=frame.longitude,
+            speed_kmh=frame.effective_speed_kmh,
+            heading_deg=95.0,
+            status=VehicleStatusCode.ACCIDENT,
+            severity=AnomalySeverity.CRITICAL,
+            signal_bars=1 if not frame.is_connected else 4,
+            battery_pct=86,
+            note=f"MERKEZ: {clean[:70]}",
         )
-    elif scenario_id == "accident_overdue":
-        idx = _step_for_km(trip_df, 231.0)
-        _reset_simulation(step=idx)
-        _inject_hazard(
-            trip_df,
-            kind="deadzone_delay",
-            title_tr="Bolu Tüneli Çıkışı Kaza & Süre Aşımı",
-            title_en="Bolu Tunnel Accident & Exit Overdue",
-            target_km=231.0,
-            radius_km=14.0,
-            severity="critical",
-            extra_silence_min=65.0,
-            extra_delay_min=35.0,
-        )
-        st.session_state["triggered_calls"] = 1
-        st.toast(
-            "🚨 Kaza & Süre Aşımı Senaryosu: Çıkış süresi aşıldı, 160 karakterlik acil SMS merkeze ulaştı!"
-            if is_tr
-            else "🚨 Accident Overdue Scenario: Exit window exceeded, 160-char emergency SMS triggered!"
-        )
-    elif scenario_id == "bolu_blizzard":
-        idx = _step_for_km(trip_df, 212.0)
-        _reset_simulation(step=idx)
-        _inject_hazard(
-            trip_df,
-            kind="severe_weather",
-            title_tr="Bolu Dağı Yoğun Kar & Gizli Buzlanma",
-            title_en="Bolu Pass Heavy Snow & Black Ice",
-            target_km=215.0,
-            radius_km=25.0,
-            severity="high",
-            extra_delay_min=25.0,
-            weather_override=0.88,
-        )
-        st.toast(
-            "❄️ Kar Fırtınası Senaryosu: Hem şoför tabletine hem merkeze buzlanma ve 50 km/s hız uyarısı gitti!"
-            if is_tr
-            else "❄️ Blizzard Scenario: Dual weather alert & 50 km/h speed limit sent to driver and dispatch!"
-        )
+    )
+    st.session_state["sms_history"].insert(0, sms_pkt)
+    st.session_state["dispatch_to_driver_alert"] = f"📲 MERKEZDEN ACİL MESAJ: {clean}"
+    _append_event_log(
+        frame.corridor_km,
+        "Merkez ➔ Şoför",
+        f"Şoföre 2G SMS + Sesli Anons gönderildi: {clean}",
+    )
+    spoken = (
+        f"Dikkat! Merkezden acil bildirim: {clean}"
+        if is_tr
+        else f"Urgent alert from dispatch: {clean}"
+    )
+    _speak_browser_tts(spoken, "tr-TR" if is_tr else "en-US")
+    st.toast(
+        "📲 Uyarı 160 karakterlik SMS ile şoför tabletine iletildi ve sesli okundu!"
+        if is_tr
+        else "📲 Alert sent to driver tablet via 160-char SMS and spoken aloud!"
+    )
 
 
 def _render_route_progress(frame: LiveFrameEvaluation, is_tr: bool) -> None:
@@ -1015,6 +1148,14 @@ def _render_driver_panel(
             unsafe_allow_html=True,
         )
 
+        # 0. Urgent Dispatch -> Driver Downlink SMS Banner (if dispatch sent an alert!)
+        downlink_alert = st.session_state.get("dispatch_to_driver_alert")
+        if downlink_alert:
+            st.markdown(
+                f'<div class="cg-alert-strip cg-alert-err"><strong>{html.escape(downlink_alert)}</strong></div>',
+                unsafe_allow_html=True,
+            )
+
         # 1. Road Advisory Banner + Audio Readout Button
         driver_notifs = [n for n in frame.notifications if n.audience in ("both", "driver")]
         voice_parts: list[str] = []
@@ -1244,7 +1385,58 @@ def _render_dispatch_panel(
                 else "💡 Send a status update from the Driver Tablet on the left to generate an automatic customer notification here."
             )
 
-        # 3. Clean 3-Metric Row + Report Download
+        # 3. Bidirectional Action: Dispatch -> Driver 2G SMS + Spoken Cab Alert!
+        with st.expander(
+            "📲 Kör Noktadaki Şoföre Acil Uyarı Gönder (2G SMS + Sesli Anons)"
+            if is_tr
+            else "📲 Send Urgent Alert to Offline Driver (2G SMS + Cab Voice)",
+            expanded=not frame.is_connected,
+        ):
+            st.caption(
+                "Merkeze ulaşan kaza, yol çalışması veya hava ihbarını interneti olmayan şoföre **160 karakterlik 2G SMS** ile gönderin; şoför tableti mesajı **otomatik sesli okur**:"
+                if is_tr
+                else "Push urgent alerts over 160-char 2G SMS; the cab tablet reads them aloud automatically:"
+            )
+            da1, da2, da3 = st.columns(3)
+            dispatch_presets = [
+                (
+                    "🚧 İleride Kaza",
+                    "İleride zincirleme kaza var, hızınızı 45 km/s'ye düşürün ve sağ şeritte kalın.",
+                ),
+                (
+                    "🚧 Yol Çalışması",
+                    "8 km ileride plansız yol çalışması nedeniyle iki şerit kapalı, dikkatli yaklaşın.",
+                ),
+                (
+                    "❄️ Gizli Buzlanma",
+                    "Bolu geçişinde gizli buzlanma ihbarı alındı, takip mesafesini artırın.",
+                ),
+            ]
+            for d_col, (d_lbl, d_txt) in zip((da1, da2, da3), dispatch_presets):
+                with d_col:
+                    if st.button(d_lbl, key=f"disp_preset_{d_lbl}", use_container_width=True):
+                        _send_dispatch_alert_to_driver(frame, d_txt, is_tr=is_tr)
+                        st.rerun()
+
+            custom_disp_msg = st.text_input(
+                "Özel merkez uyarısı",
+                value="",
+                placeholder="Örn: Gişelerde yoğunluk var, alternatif çıkış kullanın...",
+                label_visibility="collapsed",
+            )
+            if st.button(
+                "📲 Özel Uyarıyı SMS + Sesli Anons Olarak Gönder"
+                if is_tr
+                else "📲 Send Custom 2G SMS + Voice Alert",
+                use_container_width=True,
+            ):
+                if custom_disp_msg.strip():
+                    _send_dispatch_alert_to_driver(frame, custom_disp_msg, is_tr=is_tr)
+                    st.rerun()
+                else:
+                    st.warning("Lütfen şoföre iletilecek uyarı metnini yazın.")
+
+        # 4. Clean 3-Metric Row + Report Download
         k1, k2, k3 = st.columns(3)
         k1.metric(
             "Önlenen Gereksiz Arama" if is_tr else "Avoided False Calls",
@@ -1347,6 +1539,10 @@ def main() -> None:
     defaults: dict[str, Any] = {
         "sim_step": 185,
         "is_playing": False,
+        "showcase_id": None,
+        "showcase_step_idx": 0,
+        "showcase_auto": False,
+        "dispatch_to_driver_alert": None,
         "follow_truck": False,
         "hazards": [],
         "acknowledged_hazard_ids": [],
@@ -1577,14 +1773,14 @@ def main() -> None:
             st.error("Koridor verisi bulunamadı (`data/processed/`).")
             return
 
-        # Top Hero + 1-Click Guided Demo Scenarios
+        # Top Hero + 3 Multi-Step Choreographed Showcases
         st.markdown(
             f"""
             <div class="cg-hero">
                 <div>
                     <h1 class="cg-hero-title">🚛 CorridorGuard {"Canlı Koridor Simülatörü" if is_tr else "Live Corridor Simulator"}</h1>
                     <p class="cg-hero-sub">
-                        {"4G internetin koptuğu tünel ve dağ geçitlerinde şoförü gereksiz yere aramadan görünürlük, 160 karakterlik acil SMS ve yapay zekâ destekli müşteri bilgilendirmesi." if is_tr else "Dead-zone freight visibility without unnecessary driver phone calls, powered by calibrated ETA windows, 160-char SMS fallback, and AI dispatch updates."}
+                        {"Aşağıdaki 3 canlı gösteriden birini seçerek **Şoför** ve **Kontrol Ekibinin** kör bölgelerde adım adım nasıl haberleştiğini izleyin veya sol menüden kendiniz olay çıkarın." if is_tr else "Pick one of the 3 guided multi-step showcases below to watch Driver & Dispatch behavior unfold step-by-step, or inject your own hazards from the sidebar."}
                     </p>
                 </div>
             </div>
@@ -1592,32 +1788,31 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-        sc1, sc2, sc3 = st.columns(3)
-        with sc1:
-            if st.button(
-                "🟢 Örnek 1: Normal Kör Bölge Geçişi (Arama Yok)"
+        showcases = build_showcase_scenarios()
+        sc_list = list(showcases.values())
+        sc_cols = st.columns(3)
+        for col, sc_obj in zip(sc_cols, sc_list):
+            is_active_sc = st.session_state.get("showcase_id") == sc_obj.scenario_id
+            btn_lbl = (
+                f"{sc_obj.badge_tr}: {sc_obj.title_tr}"
                 if is_tr
-                else "🟢 Demo 1: Normal Dead-Zone Transit",
-                use_container_width=True,
-            ):
-                _apply_quick_scenario(trip_df, "normal_deadzone", is_tr)
-                st.rerun()
-        with sc2:
-            if st.button(
-                "🚨 Örnek 2: Tünelde Kaza & Acil SMS"
-                if is_tr
-                else "🚨 Demo 2: Tunnel Accident & SMS",
-                use_container_width=True,
-            ):
-                _apply_quick_scenario(trip_df, "accident_overdue", is_tr)
-                st.rerun()
-        with sc3:
-            if st.button(
-                "❄️ Örnek 3: Bolu Dağı Kar & Buzlanma" if is_tr else "❄️ Demo 3: Bolu Pass Blizzard",
-                use_container_width=True,
-            ):
-                _apply_quick_scenario(trip_df, "bolu_blizzard", is_tr)
-                st.rerun()
+                else f"{sc_obj.badge_en}: {sc_obj.title_en}"
+            )
+            with col:
+                if st.button(
+                    btn_lbl,
+                    key=f"launch_{sc_obj.scenario_id}",
+                    type="primary" if is_active_sc else "secondary",
+                    use_container_width=True,
+                ):
+                    _start_showcase(
+                        trip_df,
+                        sc_obj.scenario_id,
+                        is_tr=is_tr,
+                        auto_play=True,
+                        speak_tts=True,
+                    )
+                    st.rerun()
 
         view_mode = st.radio(
             "Görünüm Seçimi",
@@ -1631,10 +1826,128 @@ def main() -> None:
             label_visibility="collapsed",
         )
 
-        run_interval = 0.95 if st.session_state.get("is_playing", False) else None
+        active_sc_id: Optional[str] = st.session_state.get("showcase_id")
+        if active_sc_id and active_sc_id in showcases and st.session_state.get("showcase_auto"):
+            run_interval: Optional[float] = 4.2
+        elif st.session_state.get("is_playing", False):
+            run_interval = 0.95
+        else:
+            run_interval = None
 
         @st.fragment(run_every=run_interval)
         def _live_canvas() -> None:
+            # Render Guided Multi-Step Story Theatre if a showcase is active!
+            curr_sc_id = st.session_state.get("showcase_id")
+            if curr_sc_id and curr_sc_id in showcases:
+                sc_active = showcases[curr_sc_id]
+                s_idx = max(
+                    0, min(len(sc_active.steps) - 1, int(st.session_state["showcase_step_idx"]))
+                )
+                # Auto-advance step cleanly when >=3.8s elapsed on the 4.2s fragment timer
+                started_at = float(st.session_state.get("showcase_step_started_at", 0.0))
+                if (
+                    st.session_state.get("showcase_auto")
+                    and started_at > 0.0
+                    and (time.monotonic() - started_at) >= 3.8
+                ):
+                    if s_idx + 1 < len(sc_active.steps):
+                        s_idx += 1
+                        _sync_showcase_step_state(
+                            trip_df, sc_active, s_idx, is_tr=is_tr, speak_tts=True
+                        )
+                    else:
+                        st.session_state["showcase_auto"] = False
+
+                s_curr = sc_active.steps[s_idx]
+
+                pills_html = "".join(
+                    f'<span class="cg-step-pill {"cg-step-active" if i == s_idx else ("cg-step-done" if i < s_idx else "")}">'
+                    f"{html.escape(st_item.short_label_tr if is_tr else st_item.short_label_en)}</span>"
+                    for i, st_item in enumerate(sc_active.steps)
+                )
+                headline_txt = html.escape(s_curr.headline_tr if is_tr else s_curr.headline_en)
+                drv_act = html.escape(
+                    s_curr.driver_behavior_tr if is_tr else s_curr.driver_behavior_en
+                )
+                dsp_act = html.escape(
+                    s_curr.dispatch_behavior_tr if is_tr else s_curr.dispatch_behavior_en
+                )
+
+                st.markdown(
+                    f"""
+                    <div class="cg-stage">
+                        <div class="cg-stepper">{pills_html}</div>
+                        <div class="cg-stage-headline">🎬 Adım {s_curr.step_number}/{len(sc_active.steps)} — {headline_txt}</div>
+                        <div class="cg-actors-grid">
+                            <div class="cg-actor-box cg-actor-driver">
+                                <div class="cg-actor-label">{"🚛 SÜRÜCÜ DAVRANIŞI & KABİN EKRANI" if is_tr else "🚛 DRIVER BEHAVIOR & CAB"}</div>
+                                {drv_act}
+                            </div>
+                            <div class="cg-actor-box cg-actor-dispatch">
+                                <div class="cg-actor-label">{"🛰️ KONTROL EKİBİ & SİSTEM TEPKİSİ" if is_tr else "🛰️ DISPATCH & SYSTEM RESPONSE"}</div>
+                                {dsp_act}
+                            </div>
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                b_prev, b_auto, b_next, b_tts, b_exit = st.columns([1.0, 1.35, 1.0, 1.15, 1.1])
+                with b_prev:
+                    if st.button(
+                        "◀ Önceki Adım" if is_tr else "◀ Prev Step",
+                        disabled=(s_idx == 0),
+                        use_container_width=True,
+                    ):
+                        st.session_state["showcase_auto"] = False
+                        _sync_showcase_step_state(
+                            trip_df, sc_active, s_idx - 1, is_tr=is_tr, speak_tts=True
+                        )
+                        st.rerun()
+                with b_auto:
+                    auto_lbl = (
+                        ("⏸ Gösteriyi Duraklat" if is_tr else "⏸ Pause Demo")
+                        if st.session_state.get("showcase_auto")
+                        else ("▶ Otomatik Oynat" if is_tr else "▶ Auto-Play Demo")
+                    )
+                    if st.button(auto_lbl, type="primary", use_container_width=True):
+                        new_auto = not bool(st.session_state.get("showcase_auto"))
+                        if new_auto and s_idx >= len(sc_active.steps) - 1:
+                            _sync_showcase_step_state(
+                                trip_df, sc_active, 0, is_tr=is_tr, speak_tts=True
+                            )
+                        st.session_state["showcase_auto"] = new_auto
+                        st.rerun()
+                with b_next:
+                    if st.button(
+                        "Sonraki Adım ▶" if is_tr else "Next Step ▶",
+                        disabled=(s_idx >= len(sc_active.steps) - 1),
+                        use_container_width=True,
+                    ):
+                        st.session_state["showcase_auto"] = False
+                        _sync_showcase_step_state(
+                            trip_df, sc_active, s_idx + 1, is_tr=is_tr, speak_tts=True
+                        )
+                        st.rerun()
+                with b_tts:
+                    if st.button(
+                        "🔊 Sesli Dinle" if is_tr else "🔊 Speak Step",
+                        use_container_width=True,
+                    ):
+                        _speak_browser_tts(
+                            s_curr.tts_voice_tr if is_tr else s_curr.tts_voice_en,
+                            "tr-TR" if is_tr else "en-US",
+                        )
+                with b_exit:
+                    if st.button(
+                        "✕ Serbest Mod" if is_tr else "✕ Free Mode",
+                        use_container_width=True,
+                    ):
+                        st.session_state["showcase_id"] = None
+                        st.session_state["showcase_auto"] = False
+                        st.rerun()
+
             max_step = len(trip_df) - 1
             current_idx = max(0, min(max_step, int(st.session_state["sim_step"])))
             curr_km_local = float(trip_df.iloc[current_idx].get("corridor_km", current_idx))
