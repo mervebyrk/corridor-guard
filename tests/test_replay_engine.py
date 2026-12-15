@@ -10,6 +10,11 @@ from shapely.geometry import Polygon
 from corridor_guard.corridor.deadzone_map import DeadZoneMap, DeadZoneSegment
 from corridor_guard.ml.anomaly import AnomalyReason
 from corridor_guard.replay.engine import FaultInjection, ReplayEngine
+from corridor_guard.replay.live_session import (
+    LiveHazard,
+    evaluate_live_frame,
+    generate_dispatch_report_markdown,
+)
 
 
 def _corridor_and_trip() -> tuple[DeadZoneMap, pd.DataFrame]:
@@ -92,3 +97,74 @@ def test_replay_with_controlled_accident_triggers_sms_and_ai_check_call() -> Non
     assert fault_step.check_call_result is not None
     assert fault_step.check_call_result.extraction.event_type == "trafik"
     assert fault_step.check_call_result.extraction.estimated_delay_min == 30
+
+
+def test_live_session_evaluates_weather_upcoming_accident_offline_sms_and_report() -> None:
+    dz_map, trip_df = _corridor_and_trip()
+    trip_df["corridor_km"] = [0.0, 12.0, 20.0, 28.0, 40.0]
+
+    hazards = [
+        LiveHazard(
+            hazard_id="HZ-01",
+            kind="severe_weather",
+            title_tr="Yoğun Kar & Buzlanma",
+            title_en="Heavy Snow & Ice",
+            corridor_km=20.0,
+            radius_km=12.0,
+            latitude=40.740,
+            longitude=31.52,
+            severity="high",
+            weather_severity_override=0.85,
+        ),
+        LiveHazard(
+            hazard_id="HZ-02",
+            kind="accident",
+            title_tr="Bolu Çıkışı Kaza",
+            title_en="Bolu Exit Accident",
+            corridor_km=36.0,
+            radius_km=4.0,
+            latitude=40.745,
+            longitude=31.68,
+            severity="critical",
+        ),
+        LiveHazard(
+            hazard_id="HZ-03",
+            kind="deadzone_delay",
+            title_tr="Kör Bölge Süre Aşımı",
+            title_en="Dead-Zone Overdue",
+            corridor_km=20.0,
+            radius_km=10.0,
+            latitude=40.740,
+            longitude=31.52,
+            severity="critical",
+            extra_silence_min=50.0,
+        ),
+    ]
+
+    frame = evaluate_live_frame(
+        trip_df=trip_df,
+        step_index=2,
+        deadzone_map=dz_map,
+        hazards=hazards,
+        elapsed_deadzone_min=10.0,
+    )
+    assert frame.in_deadzone is True
+    assert frame.speed_limit_kmh <= 50.0
+    assert frame.sms_encoded is not None and len(frame.sms_encoded) <= 160
+    assert any(n.category == "weather" for n in frame.notifications)
+    assert any(n.category == "accident" for n in frame.notifications)
+
+    report_md = generate_dispatch_report_markdown(
+        vehicle_id="34CG001",
+        corridor_name="O-4 Istanbul-Bolu-Ankara",
+        frame=frame,
+        event_log=[{"time": "14:10:00 UTC", "km": "20.0", "source": "Test", "message": "Kaza"}],
+        avoided_calls=3,
+        triggered_calls=1,
+        sms_history=[frame.sms_encoded],
+        customer_messages=["Test müşteri mesajı"],
+        lang="tr",
+    )
+    assert "CorridorGuard Operasyon & Sefer Raporu" in report_md
+    assert "3 gereksiz arama önlendi" in report_md
+    assert frame.sms_encoded in report_md

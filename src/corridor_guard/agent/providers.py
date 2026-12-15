@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -84,6 +85,17 @@ class LLMProvider(ABC):
         context: dict[str, Any],
     ) -> dict[str, Any]:
         """Parse a driver's status message into structured incident fields."""
+
+    def extract_incident_from_audio(
+        self,
+        audio_bytes: bytes,
+        mime_type: str,
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Parse a driver's raw voice recording into structured incident fields."""
+        raise NotImplementedError(
+            f"Provider {self.name!r} does not support direct audio input; use 'gemini' or text."
+        )
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -526,21 +538,13 @@ class GeminiProvider(LLMProvider):
             )
         return urls
 
-    def extract_incident(
-        self,
-        driver_message: str,
-        context: dict[str, Any],
-    ) -> dict[str, Any]:
-        user_prompt = json.dumps(
-            {"driver_message": driver_message, "context": context},
-            ensure_ascii=False,
-        )
+    def _post_parts(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         payload = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": [
                 {
                     "role": "user",
-                    "parts": [{"text": user_prompt}],
+                    "parts": parts,
                 }
             ],
             "generationConfig": {
@@ -562,8 +566,8 @@ class GeminiProvider(LLMProvider):
                 with urlopen(req, timeout=self._timeout_sec) as resp:  # noqa: S310
                     data = json.loads(resp.read().decode("utf-8"))
                 candidates = data.get("candidates") or []
-                parts = candidates[0]["content"]["parts"]
-                text = "".join(part.get("text", "") for part in parts)
+                resp_parts = candidates[0]["content"]["parts"]
+                text = "".join(part.get("text", "") for part in resp_parts)
                 return _extract_json_object(text)
             except HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")[:300]
@@ -571,6 +575,38 @@ class GeminiProvider(LLMProvider):
             except Exception as exc:
                 last_err = exc
         raise RuntimeError(f"Gemini API call failed: {last_err}")
+
+    def extract_incident(
+        self,
+        driver_message: str,
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        user_prompt = json.dumps(
+            {"driver_message": driver_message, "context": context},
+            ensure_ascii=False,
+        )
+        return self._post_parts([{"text": user_prompt}])
+
+    def extract_incident_from_audio(
+        self,
+        audio_bytes: bytes,
+        mime_type: str,
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        if not audio_bytes:
+            raise ValueError("Audio recording is empty.")
+        audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
+        instruction = (
+            "Listen carefully to this truck driver's Turkish or English voice report. "
+            "Transcribe what they said into `evidence_quote` and extract the structured JSON "
+            f"incident fields. Context: {json.dumps(context, ensure_ascii=False)}"
+        )
+        return self._post_parts(
+            [
+                {"text": instruction},
+                {"inlineData": {"mimeType": mime_type, "data": audio_b64}},
+            ]
+        )
 
 
 def create_provider(config: Optional[ProviderConfig] = None) -> LLMProvider:

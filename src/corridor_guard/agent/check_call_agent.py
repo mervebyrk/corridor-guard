@@ -114,3 +114,35 @@ class CheckCallAgent:
             previous_eta_window=current_eta_window,
             updated_eta_window=updated_window,
         )
+
+    def process_driver_audio(
+        self,
+        audio_bytes: bytes,
+        *,
+        mime_type: str = "audio/wav",
+        current_eta_window: Optional[ETAWindow] = None,
+        vehicle_context: Optional[dict[str, Any]] = None,
+    ) -> CheckCallResult:
+        """Process a driver's raw voice recording directly via multimodal LLM (e.g., Gemini)."""
+        if not audio_bytes:
+            raise ValueError("Driver audio payload cannot be empty.")
+
+        context = dict(vehicle_context or {})
+        raw_payload = self.provider.extract_incident_from_audio(audio_bytes, mime_type, context)
+        extraction = CheckCallExtraction.model_validate(raw_payload)
+
+        updated_window: Optional[ETAWindow] = None
+        if current_eta_window is not None:
+            updated_window = revise_eta_window(
+                current_eta_window,
+                delay_min=extraction.estimated_delay_min,
+                severity=extraction.severity,
+            )
+
+        return CheckCallResult(
+            provider_name=f"{self.provider.name}_voice",
+            processed_at_utc=datetime.now(timezone.utc),
+            extraction=extraction,
+            previous_eta_window=current_eta_window,
+            updated_eta_window=updated_window,
+        )
