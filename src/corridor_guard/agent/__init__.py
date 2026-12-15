@@ -8,10 +8,12 @@ from corridor_guard.agent.check_call_agent import (
 from corridor_guard.agent.providers import (
     AnthropicProvider,
     DemoRuleProvider,
+    GeminiProvider,
     LLMProvider,
     OpenAICompatibleProvider,
     ProviderConfig,
     create_provider,
+    load_local_env,
 )
 
 __all__ = [
@@ -20,8 +22,10 @@ __all__ = [
     "CheckCallExtraction",
     "CheckCallResult",
     "DemoRuleProvider",
+    "GeminiProvider",
     "LLMProvider",
     "OpenAICompatibleProvider",
     "ProviderConfig",
     "create_provider",
+    "load_local_env",
 ]

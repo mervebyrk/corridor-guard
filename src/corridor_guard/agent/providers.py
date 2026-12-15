@@ -3,14 +3,44 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any, Literal, Optional
+from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from pydantic import BaseModel
 
-ProviderName = Literal["demo", "openai", "claude", "grok", "ollama"]
+ProviderName = Literal["demo", "gemini", "openai", "claude", "grok", "ollama"]
+
+
+def load_local_env(env_path: Optional[Path] = None) -> dict[str, str]:
+    """Load simple KEY=VALUE pairs from a local .env file without overriding existing env vars."""
+    candidates = (
+        [env_path]
+        if env_path is not None
+        else [Path.cwd() / ".env", Path(__file__).resolve().parents[3] / ".env"]
+    )
+    loaded: dict[str, str] = {}
+    for candidate in candidates:
+        if candidate is None or not candidate.exists():
+            continue
+        for raw_line in candidate.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and value and key not in os.environ:
+                os.environ[key] = value
+                loaded[key] = value
+        break
+    return loaded
+
 
 SYSTEM_PROMPT = """You are CorridorGuard's logistics Check-Call extraction agent.
 Convert a truck driver's short Turkish or English message into a strict JSON object with keys:
@@ -453,44 +483,150 @@ class AnthropicProvider(LLMProvider):
         return _extract_json_object(content)
 
 
+class GeminiProvider(LLMProvider):
+    """Supports Google Gemini via Google AI Studio / Vertex Express REST API."""
+
+    _FALLBACK_MODELS: tuple[str, ...] = (
+        "gemini-3.1-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-flash-latest",
+    )
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "gemini-3.1-flash-lite",
+        base_url: Optional[str] = None,
+        timeout_sec: float = 30.0,
+    ) -> None:
+        if not api_key:
+            raise ValueError("GeminiProvider requires an API key (GEMINI_API_KEY).")
+        self._api_key = api_key.strip()
+        self._model = model
+        self._base_url = base_url.rstrip("/") if base_url else None
+        self._timeout_sec = timeout_sec
+
+    @property
+    def name(self) -> str:
+        return "gemini"
+
+    def _candidate_urls(self) -> list[str]:
+        models = [self._model] + [m for m in self._FALLBACK_MODELS if m != self._model]
+        if self._base_url:
+            return [f"{self._base_url}/models/{m}:generateContent" for m in models]
+        urls: list[str] = []
+        for m in models:
+            urls.append(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+            )
+        if self._api_key.startswith("AQ."):
+            urls.append(
+                f"https://aiplatform.googleapis.com/v1/publishers/google/models/{self._model}:generateContent"
+            )
+        return urls
+
+    def extract_incident(
+        self,
+        driver_message: str,
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        user_prompt = json.dumps(
+            {"driver_message": driver_message, "context": context},
+            ensure_ascii=False,
+        )
+        payload = {
+            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": user_prompt}],
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.0,
+                "responseMimeType": "application/json",
+            },
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self._api_key,
+        }
+        encoded_payload = json.dumps(payload).encode("utf-8")
+
+        last_err: Optional[Exception] = None
+        for url in self._candidate_urls():
+            full_url = f"{url}?key={quote(self._api_key, safe='')}"
+            req = Request(full_url, data=encoded_payload, headers=headers, method="POST")
+            try:
+                with urlopen(req, timeout=self._timeout_sec) as resp:  # noqa: S310
+                    data = json.loads(resp.read().decode("utf-8"))
+                candidates = data.get("candidates") or []
+                parts = candidates[0]["content"]["parts"]
+                text = "".join(part.get("text", "") for part in parts)
+                return _extract_json_object(text)
+            except HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")[:300]
+                last_err = RuntimeError(f"Gemini HTTP {exc.code} at {url}: {body}")
+            except Exception as exc:
+                last_err = exc
+        raise RuntimeError(f"Gemini API call failed: {last_err}")
+
+
 def create_provider(config: Optional[ProviderConfig] = None) -> LLMProvider:
     """Instantiate the requested LLM provider (defaults to zero-key DemoRuleProvider)."""
+    load_local_env()
     cfg = config or ProviderConfig()
     if cfg.provider == "demo":
         return DemoRuleProvider()
+    if cfg.provider == "gemini":
+        key = cfg.api_key or os.environ.get("GEMINI_API_KEY")
+        if not key:
+            raise ValueError("Gemini provider requires GEMINI_API_KEY.")
+        return GeminiProvider(
+            api_key=key,
+            model=cfg.model or "gemini-3.1-flash-lite",
+            base_url=cfg.base_url,
+            timeout_sec=cfg.timeout_sec,
+        )
     if cfg.provider == "openai":
-        if not cfg.api_key:
+        key = cfg.api_key or os.environ.get("OPENAI_API_KEY")
+        if not key:
             raise ValueError("OpenAI provider requires api_key (BYOK).")
         return OpenAICompatibleProvider(
             provider_name="openai",
             base_url=cfg.base_url or "https://api.openai.com/v1",
             model=cfg.model or "gpt-4o-mini",
-            api_key=cfg.api_key,
+            api_key=key,
             timeout_sec=cfg.timeout_sec,
         )
     if cfg.provider == "grok":
-        if not cfg.api_key:
+        key = cfg.api_key or os.environ.get("XAI_API_KEY")
+        if not key:
             raise ValueError("Grok provider requires api_key (BYOK).")
         return OpenAICompatibleProvider(
             provider_name="grok",
             base_url=cfg.base_url or "https://api.x.ai/v1",
             model=cfg.model or "grok-2-latest",
-            api_key=cfg.api_key,
+            api_key=key,
             timeout_sec=cfg.timeout_sec,
         )
     if cfg.provider == "ollama":
         return OpenAICompatibleProvider(
             provider_name="ollama",
-            base_url=cfg.base_url or "http://localhost:11434/v1",
+            base_url=cfg.base_url
+            or os.environ.get("OLLAMA_BASE_URL")
+            or "http://localhost:11434/v1",
             model=cfg.model or "llama3.1",
             api_key=cfg.api_key,
             timeout_sec=cfg.timeout_sec,
         )
     if cfg.provider == "claude":
-        if not cfg.api_key:
+        key = cfg.api_key or os.environ.get("ANTHROPIC_API_KEY")
+        if not key:
             raise ValueError("Claude provider requires api_key (BYOK).")
         return AnthropicProvider(
-            api_key=cfg.api_key,
+            api_key=key,
             model=cfg.model or "claude-3-5-sonnet-latest",
             base_url=cfg.base_url or "https://api.anthropic.com",
             timeout_sec=cfg.timeout_sec,

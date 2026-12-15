@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
 from corridor_guard.agent.check_call_agent import CheckCallAgent
-from corridor_guard.agent.providers import ProviderConfig
+from corridor_guard.agent.providers import GeminiProvider, ProviderConfig, load_local_env
 from corridor_guard.ml.conformal_eta import ETAWindow
 
 
@@ -69,3 +70,19 @@ def test_agent_rejects_empty_driver_message() -> None:
     agent = CheckCallAgent()
     with pytest.raises(ValueError, match="cannot be empty"):
         agent.process_driver_response("   ")
+
+
+def test_gemini_provider_candidate_urls_and_env_loader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("CORRIDOR_TEST_KEY=secret123\n", encoding="utf-8")
+    monkeypatch.delenv("CORRIDOR_TEST_KEY", raising=False)
+
+    loaded = load_local_env(env_file)
+    assert loaded["CORRIDOR_TEST_KEY"] == "secret123"
+
+    provider = GeminiProvider(api_key="AQ.test-key")
+    urls = provider._candidate_urls()
+    assert any("generativelanguage.googleapis.com" in u for u in urls)
+    assert any("aiplatform.googleapis.com" in u for u in urls)
