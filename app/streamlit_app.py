@@ -567,6 +567,13 @@ def _process_driver_update(
         )
     )
     st.session_state["sms_history"].insert(0, sms_pkt)
+    # Mark active hazards at this location as handled so the truck resumes smoothly.
+    ack_ids: set[str] = set(st.session_state.get("acknowledged_hazard_ids", []))
+    for hz in frame.active_hazards:
+        ack_ids.add(hz.hazard_id)
+    st.session_state["acknowledged_hazard_ids"] = list(ack_ids)
+    st.session_state["sim_step"] = int(st.session_state["sim_step"]) + 2
+    st.session_state["is_playing"] = True
     _append_event_log(
         frame.corridor_km,
         source_lbl,
@@ -861,6 +868,7 @@ def main() -> None:
         "sim_step": 185,
         "is_playing": False,
         "hazards": [],
+        "acknowledged_hazard_ids": [],
         "elapsed_dz_min": 0.0,
         "avoided_calls": 0,
         "triggered_calls": 0,
@@ -906,13 +914,22 @@ def main() -> None:
             with p1:
                 play_lbl = "⏸ Durdur" if st.session_state["is_playing"] else "▶ Başlat"
                 if st.button(play_lbl, type="primary", use_container_width=True):
-                    st.session_state["is_playing"] = not st.session_state["is_playing"]
+                    new_state = not st.session_state["is_playing"]
+                    st.session_state["is_playing"] = new_state
+                    if new_state:
+                        # Acknowledge any hazard currently under the truck so Play always moves forward.
+                        ack_ids = set(st.session_state.get("acknowledged_hazard_ids", []))
+                        for hz in st.session_state["hazards"]:
+                            if abs(hz.corridor_km - curr_km) <= hz.radius_km:
+                                ack_ids.add(hz.hazard_id)
+                        st.session_state["acknowledged_hazard_ids"] = list(ack_ids)
                     st.rerun()
             with p2:
                 if st.button("🔄 Sıfırla", use_container_width=True):
                     st.session_state["sim_step"] = 185
                     st.session_state["is_playing"] = False
                     st.session_state["hazards"] = []
+                    st.session_state["acknowledged_hazard_ids"] = []
                     st.session_state["elapsed_dz_min"] = 0.0
                     st.session_state["avoided_calls"] = 0
                     st.session_state["triggered_calls"] = 0
@@ -1014,6 +1031,7 @@ def main() -> None:
                 "🧹 Olayları Temizle", use_container_width=True
             ):
                 st.session_state["hazards"] = []
+                st.session_state["acknowledged_hazard_ids"] = []
                 st.rerun()
 
             st.divider()
@@ -1143,7 +1161,7 @@ def main() -> None:
         else:
             _render_dispatch_panel(frame, is_tr=is_tr, lang=lang, live_weather=live_weather)
 
-        # Smooth auto-play loop
+        # Smooth auto-play loop (pauses at most once per NEW unacknowledged critical event)
         if st.session_state["is_playing"]:
             if current_idx < max_step:
                 if frame.in_deadzone:
@@ -1156,10 +1174,16 @@ def main() -> None:
                         )
                 else:
                     st.session_state["elapsed_dz_min"] = 0.0
-                if frame.decision.trigger_check_call:
+
+                ack_ids = set(st.session_state.get("acknowledged_hazard_ids", []))
+                unack_hazards = [h for h in frame.active_hazards if h.hazard_id not in ack_ids]
+                if frame.decision.trigger_check_call and unack_hazards:
                     st.session_state["triggered_calls"] = (
                         int(st.session_state["triggered_calls"]) + 1
                     )
+                    for hz in unack_hazards:
+                        ack_ids.add(hz.hazard_id)
+                    st.session_state["acknowledged_hazard_ids"] = list(ack_ids)
                     st.session_state["is_playing"] = False
                 else:
                     time.sleep(0.45)
